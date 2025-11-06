@@ -1,0 +1,227 @@
+
+
+const express = require("express");
+const cors = require("cors");
+const os = require("os");
+const process = require("process");
+
+const app = express();
+app.use(express.json());
+
+// Config from environment
+const PORT = parseInt(process.env.PORT || "3000", 10);
+const INSTANCE_ID = process.env.INSTANCE_ID || process.env.HOSTNAME || os.hostname();
+const AWS_REGION = process.env.AWS_REGION || process.env.AWS_DEFAULT_REGION || "unknown";
+const FRONTEND_BUILD_DIR = process.env.FRONTEND_BUILD_DIR || ""; // if provided, serve static files
+const CORS_ORIGINS = (process.env.CORS_ORIGINS || "*").split(",").map(s => s.trim());
+const MONGO_URI = process.env.MONGO_URI || "";
+const BASE_PATH = process.env.BASE_PATH || ""; // optional prefix, e.g. "/app"
+
+// Basic CORS handling (allow comma-separated origins or "*" by default)
+const corsOptions = {
+  origin: function (origin, callback) {
+    if (!origin) return callback(null, true); // allow non-browser clients
+    if (CORS_ORIGINS.includes("*") || CORS_ORIGINS.includes(origin)) return callback(null, true);
+    return callback(new Error("CORS policy: origin not allowed"), false);
+  },
+  optionsSuccessStatus: 200,
+};
+app.use(cors(corsOptions));
+
+// Optional MongoDB setup (mongoose)
+let mongoose = null;
+let dbConnected = false;
+async function connectMongo() {
+  if (!MONGO_URI) return;
+  try {
+    mongoose = require("mongoose");
+    await mongoose.connect(MONGO_URI, {
+      useNewUrlParser: true,
+      useUnifiedTopology: true,
+    });
+    dbConnected = true;
+    console.log("✅ Connected to MongoDB");
+  } catch (err) {
+    dbConnected = false;
+    console.error("❌ MongoDB connection failed:", err.message);
+  }
+}
+if (MONGO_URI) {
+  connectMongo();
+}
+
+// Simple in-memory store (used if no DB)
+const items = new Map();
+function createItem(text) {
+  const id = Math.random().toString(36).slice(2, 10);
+  const obj = { id, text, createdAt: new Date().toISOString() };
+  items.set(id, obj);
+  return obj;
+}
+createItem(`Seed from instance ${INSTANCE_ID}`);
+
+// If Mongo is connected, define a simple Item model
+let ItemModel = null;
+if (MONGO_URI) {
+  try {
+    const schema = new (require("mongoose").Schema)({
+      text: String,
+      createdAt: { type: Date, default: () => new Date() },
+    });
+    ItemModel = mongoose.model("Item", schema);
+  } catch (err) {
+    // model may already be defined in hot-reload scenarios
+    try { ItemModel = mongoose.model("Item"); } catch (e) { ItemModel = null; }
+  }
+}
+
+// --- Health & Readiness ---
+// ALB typically expects a 200 response at a configured path (e.g., /health).
+app.get(`${BASE_PATH}/health`, (req, res) => {
+  // Simple liveness check
+  res.status(200).json({ status: "ok", instance: INSTANCE_ID, time: new Date().toISOString() });
+});
+
+// Readiness endpoint should verify dependencies (DB) when used by ALB before routing traffic.
+app.get(`${BASE_PATH}/ready`, (req, res) => {
+  if (MONGO_URI) {
+    if (dbConnected) return res.status(200).json({ ready: true, db: "connected" });
+    return res.status(503).json({ ready: false, db: "disconnected" });
+  }
+  return res.status(200).json({ ready: true, db: "not-configured" });
+});
+
+// Metadata useful to test which EC2 served the request
+app.get(`${BASE_PATH}/meta`, (req, res) => {
+  res.json({
+    instanceId: INSTANCE_ID,
+    hostname: os.hostname(),
+    region: AWS_REGION,
+    pid: process.pid,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// --- API routes ---
+// Get items (from DB if configured, else in-memory)
+app.get(`${BASE_PATH}/api/items`, async (req, res) => {
+  try {
+    if (ItemModel && dbConnected) {
+      const docs = await ItemModel.find().sort({ createdAt: -1 }).lean().exec();
+      return res.json(docs.map(d => ({ id: d._id, text: d.text, createdAt: d.createdAt })));
+    } else {
+      return res.json(Array.from(items.values()).sort((a,b)=> b.createdAt.localeCompare(a.createdAt)));
+    }
+  } catch (err) {
+    console.error("GET /api/items error:", err);
+    return res.status(500).json({ message: "Internal error" });
+  }
+});
+
+// Create item
+app.post(`${BASE_PATH}/api/items`, async (req, res) => {
+  const { text } = req.body || {};
+  if (!text || typeof text !== "string") return res.status(400).json({ message: "text is required" });
+  try {
+    if (ItemModel && dbConnected) {
+      const doc = await new ItemModel({ text }).save();
+      return res.status(201).json({ id: doc._id, text: doc.text, createdAt: doc.createdAt });
+    } else {
+      const item = createItem(text);
+      return res.status(201).json(item);
+    }
+  } catch (err) {
+    console.error("POST /api/items error:", err);
+    return res.status(500).json({ message: "Internal error" });
+  }
+});
+
+// Delete item
+app.delete(`${BASE_PATH}/api/items/:id`, async (req, res) => {
+  const id = req.params.id;
+  try {
+    if (ItemModel && dbConnected) {
+      const result = await ItemModel.findByIdAndDelete(id).exec();
+      if (!result) return res.status(404).json({ message: "Not found" });
+      return res.json({ message: "Deleted", id });
+    } else {
+      if (!items.has(id)) return res.status(404).json({ message: "Not found" });
+      items.delete(id);
+      return res.json({ message: "Deleted", id });
+    }
+  } catch (err) {
+    console.error("DELETE /api/items error:", err);
+    return res.status(500).json({ message: "Internal error" });
+  }
+});
+
+// --- Optionally serve frontend build (so you can host frontend separately or on same instance) ---
+if (FRONTEND_BUILD_DIR) {
+  const path = require("path");
+  const expressStatic = require("express").static;
+  const buildPath = path.resolve(FRONTEND_BUILD_DIR);
+  console.log("Serving frontend build from:", buildPath);
+  app.use(BASE_PATH, expressStatic(buildPath, { index: false }));
+
+  // SPA fallback: serve index.html for non-API GET requests
+  app.get(`${BASE_PATH}/*`, (req, res, next) => {
+    if (req.path.startsWith("/api") || req.path === "/health" || req.path === "/ready" || req.path === "/meta") return next();
+    res.sendFile(path.join(buildPath, "index.html"), err => {
+      if (err) next();
+    });
+  });
+}
+
+// Fallback 404 for API routes
+app.use((req, res, next) => {
+  if (req.path.startsWith(`${BASE_PATH}/api`) || req.path.startsWith(`${BASE_PATH}/health`) || req.path.startsWith(`${BASE_PATH}/ready`)) {
+    return res.status(404).json({ message: "Not found" });
+  }
+  // For other routes when no frontend is served, show a small info page
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(`<html><body>
+    <h3>Fullstack app (backend instance)</h3>
+    <p>Instance: ${INSTANCE_ID}</p>
+    <p>Try <a href="${BASE_PATH}/meta">${BASE_PATH}/meta</a> or <a href="${BASE_PATH}/health">${BASE_PATH}/health</a></p>
+  </body></html>`);
+});
+
+// Graceful shutdown to handle deployments / ASG scaling
+let shuttingDown = false;
+const server = app.listen(PORT, () => {
+  console.log(`Server listening on port ${PORT} (instance=${INSTANCE_ID})`);
+  console.log(`Health: http://localhost:${PORT}${BASE_PATH}/health  Ready: ${BASE_PATH}/ready`);
+});
+
+// Handle signals
+function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}. Starting graceful shutdown...`);
+  // Stop accepting new connections
+  server.close(async (err) => {
+    if (err) console.error("Error closing server:", err);
+    // Close DB connection if present
+    if (mongoose && dbConnected) {
+      try {
+        await mongoose.disconnect();
+        console.log("MongoDB disconnected");
+      } catch (e) {
+        console.warn("Error disconnecting MongoDB:", e);
+      }
+    }
+    console.log("Shutdown complete. Exiting.");
+    process.exit(0);
+  });
+  // Force exit after 10s
+  setTimeout(() => {
+    console.warn("Forcing shutdown after timeout.");
+    process.exit(1);
+  }, 10000);
+}
+
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+
+// Export for testing (optional)
+module.exports = app;
